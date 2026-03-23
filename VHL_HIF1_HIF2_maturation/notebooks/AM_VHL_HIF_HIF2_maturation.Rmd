@@ -1,0 +1,691 @@
+---
+title: "Maturation analysis, VHL-HIF1-HIF2 KOs"
+author: "Irene Adán"
+date: "2026-02-11"
+output: 
+  html_document: 
+    toc: TRUE #Table of contents
+    toc_float: TRUE #Floating instead of at the beginniing
+    number_sections: TRUE
+    paged: TRUE
+    collapse: FALSE
+    theme: flatly
+link-citations: TRUE
+editor_options: 
+  chunk_output_type: inline
+bibliography: references.bib
+---
+
+```{=html}
+<style>
+
+body {
+text-align: justify;
+}
+
+
+a:hover {
+  color: #3F9AAE;  /* Color when going over link! */
+}
+
+/* Heading 1 color */
+h1 {
+  color: #13341E; 
+}
+
+h2 {
+  color: #4E7145;
+}
+
+h3 {
+  color: #EB9C35;
+}
+blockquote {
+  border-left: 5px solid #13341E;
+  font-size: 1.1em;
+  padding-left: 1em;
+  margin-left: 0;
+  color: #333;
+  font-style: italic;
+  background-color: #f8f9fa;
+}
+</style>
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Background and aim
+
+With this reanalysis we will try to solve this specific question:
+
+> *It remains unclear whether HIF1a and/or HIF2a deletion can rescue the developmental defects observed in Vhl deficiency.*
+
+To solve it, we have firstly reanalyzed the dataset provided by @schneider2014 in order to identify the early and late transcriptional changes occurring to alveolar macrophages (AMs) during their transition into adults. Using the gene list obtained after that reanalysis, we are going to plot the maturation signature of each genotype.
+
+# Setup
+
+```{r, message=FALSE}
+
+# Libraries
+## Directories
+library(here)
+## GSEA-KEGG and GO
+library(limma)
+library(fgsea)
+library(org.Mm.eg.db)
+library(GO.db)
+## Clusterprofiler
+library(clusterProfiler)
+
+## Visualization
+library(ggvenn)
+## Data wrangling
+library(data.table)
+library(tidyverse)
+
+# Seed
+set.seed(0)
+# Paths
+path_data <- here("data-EP2220")
+path_Manfred <- here("data-IAB2548 reanalysis Manfred")
+
+# Rmarkdown settings
+knitr::opts_chunk$set(
+  echo = TRUE, 
+  fig.align = "center", 
+  fig.pos = "H", 
+  fig.path = here("figure_output", "plot-"), 
+  message = FALSE, 
+  warning = FALSE, 
+  #comment = NA, 
+  dev = c("png", "pdf"), 
+  dpi = 300,  
+  fig.width = 7,
+  fig.heigth = 5)
+
+## global options
+options(encoding = "UTF-8") 
+```
+
+# Load data
+
+## Priego data
+
+```{r}
+
+# Using data.table library and then converting to data.frame because it is faster
+
+# LogFC and p adj tables with all genotypes
+tableTotal <- as.data.frame(
+  data.table::fread(file = file.path(path_data, "DEGtotal.tsv.gz"))
+  )
+rownames(tableTotal) <- tableTotal$V1 # Adding row names (stored in first row)
+tableTotal$V1 <- NULL # Deleting first row after adding row names
+
+# LogFC and p adj tables only VHL KO
+tableVHL <- as.data.frame(
+  data.table::fread(file = file.path(path_data, "VHL.tsv.gz"))
+)
+rownames(tableVHL) <- tableVHL$V1
+tableVHL$V1 <- NULL
+
+# LogFC and p adj tables only HIF1/VHL KO
+tableDKO1 <- as.data.frame(
+  data.table::fread(file = file.path(path_data, "DKO1.tsv.gz"))
+)
+rownames(tableDKO1) <- tableDKO1$V1
+tableDKO1$V1 <- NULL
+
+# LogFC and p adj tables only HIF2/VHL KO
+tableDKO2 <- as.data.frame(
+  data.table::fread(file = file.path(path_data, "DKO2.tsv.gz"))
+)
+rownames(tableDKO2) <- tableDKO2$V1
+tableDKO2$V1 <- NULL
+
+# LogFC and p adj tables only TKO KO
+tableTKO <- as.data.frame(
+  data.table::fread(file = file.path(path_data, "TKO.tsv.gz"))
+)
+rownames(tableTKO) <- tableTKO$V1
+tableTKO$V1 <- NULL
+
+# lcpm = log counts per million. They are log-transformed CPM values that have been normalized using TMM scaling factors
+lcpmTMM <- as.data.frame(
+  data.table::fread(file = file.path(path_data, "lcpmTMM.tsv.gz"))
+)
+rownames(lcpmTMM) <- lcpmTMM$V1
+lcpmTMM$V1 <- NULL
+```
+
+## Reanalysis from Schneider et al 2014
+
+```{r}
+# Read datasets
+adultvsP2 <- read.table(
+  here(path_Manfred, "all_genes_adultvsP2.txt"), 
+  header = TRUE, 
+  row.names = 1, 
+  sep = "\t")
+adultvsP11 <- read.table(
+  here(path_Manfred, "all_genes_adultvsP11.txt"), 
+  header = TRUE, 
+  row.names = 1, 
+  sep = "\t")
+P11vsP2 <- read.table(
+  here(path_Manfred, "all_genes_P11vsP2.txt"), 
+  header = TRUE, 
+  row.names = 1, 
+  sep = "\t")
+
+# Establish rownames and ENTREZID as characters for safety
+
+dfs <- list(
+  adultvsP2,
+  adultvsP11,
+  P11vsP2
+)
+
+dfs <- lapply(dfs, function(df) {
+  rownames(df) <- as.character(rownames(df))
+  df$ENTREZID <- as.character(df$ENTREZID)
+  df
+})
+
+# Then assign back
+adultvsP2 <- dfs[[1]]
+adultvsP11 <- dfs[[2]]
+P11vsP2 <- dfs[[3]]
+```
+
+# Venn diagrams
+
+For simplification we will only do the analysis with *Adult vs P2*, because it was the most comprehensive in previous analyses. We will optionally add *adult vs P11* and *P11 vs P2* later on.
+
+```{r}
+# Create a list with the 3 genotypes
+AMs_list <- list(
+  VHL = tableVHL, 
+  DKO1 = tableDKO1, 
+  DKO2 = tableDKO2
+)
+```
+
+## Immature-related genes (overexpressed in P2)
+
+### Immature-related genes (overexpressed in P2), which are upregulated in VHL KO and DKOs
+
+We will do Venn diagrams selecting in the Manfred datased for those genes overexpressed in P2 (with negative logFC because we are comparing *Adult vs P2*). They will be immature-related genes. Then, we will select the overexpressed genes in the KOs from Priego dataset (since the VHL KOs should be more immature than the WT). This will give information on what HIF isoform drives the immature phenotype (whichever has less overlap in the Venn).
+
+```{r immature-genes-up-ko, fig.height=7, fig.width=7}
+# Filter genotypes by p.value and LogFC
+AMs_list_Venn <- map(AMs_list, \(genotype) {
+  filter(genotype, adj.P.Val < 0.05 & logFC > 0) |> 
+    dplyr::select(SYMBOL) |> 
+    pull()
+})
+
+# Filter Manfred dataset by p.value and LogFC
+adultvsP2 |> filter(adj.P.Val < 0.05 & logFC < 0) |> 
+  dplyr::select(SYMBOL) |> 
+  pull() -> AdultVsP2Venn
+
+# Create a new list with all the genotypes we want to compare
+AMs_list_Venn_immature <- AMs_list_Venn
+AMs_list_Venn_immature[["AdultVsP2"]] <- AdultVsP2Venn
+
+# Venn altogether
+ggvenn(AMs_list_Venn_immature, 
+       fill_color =  c("#96b67c","#e3b963", "#bd626b", "#C9A0DC"),
+       set_name_size = 5, 
+       text_size = 3, 
+       fill_alpha = 0.8)
+
+# Lists for Venn separate
+VHL_Manf_venn <- list(VHL = AMs_list_Venn[["VHL"]], 
+                      AdultVsP2 = AdultVsP2Venn)
+
+DKO1_Manf_venn <- list(DKO1 = AMs_list_Venn[["DKO1"]], 
+                      AdultVsP2 = AdultVsP2Venn)
+
+DKO2_Manf_venn <- list(DKO2 = AMs_list_Venn[["DKO2"]], 
+                      AdultVsP2 = AdultVsP2Venn)
+
+# Venn diagrams
+ggvenn(VHL_Manf_venn, 
+       fill_color =  c("#96b67c", "#C9A0DC"),
+       set_name_size = 5, 
+       text_size = 3, 
+       fill_alpha = 0.8)
+
+ggvenn(DKO1_Manf_venn, 
+       fill_color =  c("#e3b963", "#C9A0DC"),
+       set_name_size = 5, 
+       text_size = 3, 
+       fill_alpha = 0.8)
+
+ggvenn(DKO2_Manf_venn, 
+       fill_color =  c("#bd626b", "#C9A0DC"),
+       set_name_size = 5, 
+       text_size = 3, 
+       fill_alpha = 0.8)
+```
+
+### Immature-related genes (overexpressed in P2), which are downregulated in VHL KO and DKOs
+
+This analysis also employs the genes overexpressed in P2 (which will have negative logFC because we are analyzing *Adult vs P2*).
+
+However, in this case we are selecting genes downregulated in the KOs from Priego dataset. With this analysis we will understand what genes related to an immature phenotype in AMs are downregulated in the KOs, meaning that for this immature-related genes, HIF aids in their downregulation (they do NOT contribute to the immature phenotype).
+
+TKO_Manf_venn \<- list(TKO = AMs_list_Venn[["TKO"]],
+
+AdultVsP2 = AdultVsP2Venn)
+
+```{r immature-genes-down-ko}
+# Filter genotypes by p.value and LogFC
+AMs_list_Venn <- map(AMs_list, \(genotype) {
+  filter(genotype, adj.P.Val < 0.05 & logFC < 0) |> 
+    dplyr::select(SYMBOL) |> 
+    pull()
+})
+
+# Filter Manfred dataset by p.value and LogFC
+adultvsP2 |> filter(adj.P.Val < 0.05 & logFC < 0) |> 
+  dplyr::select(SYMBOL) |> 
+  pull() -> AdultVsP2Venn
+
+# Create a new list with all the genotypes we want to compare
+AMs_list_Venn_immatureDown <- AMs_list_Venn
+AMs_list_Venn_immatureDown[["AdultVsP2"]] <- AdultVsP2Venn
+
+# Venn altogether
+ggvenn(AMs_list_Venn_immatureDown, 
+       fill_color =  c("#96b67c","#e3b963", "#bd626b", "#C9A0DC"),
+       set_name_size = 5, 
+       text_size = 3, 
+       fill_alpha = 0.8)
+
+# Lists for Venn separate
+VHL_Manf_venn <- list(VHL = AMs_list_Venn[["VHL"]], 
+                      AdultVsP2 = AdultVsP2Venn)
+
+DKO1_Manf_venn <- list(DKO1 = AMs_list_Venn[["DKO1"]], 
+                      AdultVsP2 = AdultVsP2Venn)
+
+DKO2_Manf_venn <- list(DKO2 = AMs_list_Venn[["DKO2"]], 
+                      AdultVsP2 = AdultVsP2Venn)
+
+# Venn diagrams
+ggvenn(VHL_Manf_venn, 
+       fill_color =  c("#96b67c", "#C9A0DC"),
+       set_name_size = 5, 
+       text_size = 3, 
+       fill_alpha = 0.8)
+
+ggvenn(DKO1_Manf_venn, 
+       fill_color =  c("#e3b963", "#C9A0DC"),
+       set_name_size = 5, 
+       text_size = 3, 
+       fill_alpha = 0.8)
+
+ggvenn(DKO2_Manf_venn, 
+       fill_color =  c("#bd626b", "#C9A0DC"),
+       set_name_size = 5, 
+       text_size = 3, 
+       fill_alpha = 0.8)
+```
+
+## Mature-related genes (overexpressed in adult)
+
+### Mature-related genes (overexpressed in adult), which are downregulated in VHL KO and DKOs
+
+In this case we are doing the opposite. We are plotting Venn diagrams of genes upregulated in Adult AMs (genes upregulated during maturation), and comparing them with genes that are downregulated in VHL KOs. These genes could contribute to the immature phenotype, as they are not upregulated as they should in the KOs.
+
+```{r maturation-genes-down-ko}
+# Filter genotypes by p.value and LogFC
+AMs_list_Venn <- map(AMs_list, \(genotype) {
+  filter(genotype, adj.P.Val < 0.05 & logFC < 0) |> 
+    dplyr::select(SYMBOL) |> 
+    pull()
+})
+
+# Filter Manfred dataset by p.value and LogFC
+adultvsP2 |> filter(adj.P.Val < 0.05 & logFC > 0) |> 
+  dplyr::select(SYMBOL) |> 
+  pull() -> AdultVsP2Venn
+
+# Create a new list with all the genotypes we want to compare
+AMs_list_Venn_mature <- AMs_list_Venn
+AMs_list_Venn_mature[["AdultVsP2"]] <- AdultVsP2Venn
+
+# Venn altogether
+ggvenn(AMs_list_Venn_mature, 
+       fill_color =  c("#96b67c","#e3b963", "#bd626b", "#C9A0DC"),
+       set_name_size = 5, 
+       text_size = 3, 
+       fill_alpha = 0.8) + 
+  ggtitle("DEG in Adult vs P2 against all genotypes")
+
+# Lists for Venn separate
+VHL_Manf_venn <- list(VHL = AMs_list_Venn[["VHL"]], 
+                      AdultVsP2 = AdultVsP2Venn)
+
+DKO1_Manf_venn <- list(DKO1 = AMs_list_Venn[["DKO1"]], 
+                      AdultVsP2 = AdultVsP2Venn)
+
+DKO2_Manf_venn <- list(DKO2 = AMs_list_Venn[["DKO2"]], 
+                      AdultVsP2 = AdultVsP2Venn)
+
+# Venn diagrams
+ggvenn(VHL_Manf_venn, 
+       fill_color =  c("#96b67c", "#C9A0DC"),
+       set_name_size = 5, 
+       text_size = 3, 
+       fill_alpha = 0.8)
+
+ggvenn(DKO1_Manf_venn, 
+       fill_color =  c("#e3b963", "#C9A0DC"),
+       set_name_size = 5, 
+       text_size = 3, 
+       fill_alpha = 0.8)
+
+ggvenn(DKO2_Manf_venn, 
+       fill_color =  c("#bd626b", "#C9A0DC"),
+       set_name_size = 5, 
+       text_size = 3, 
+       fill_alpha = 0.8)
+```
+
+### Mature-related genes (overexpressed in adult), which are upregulated in VHL KO and DKOs
+
+This analysis also employs the genes overexpressed in adult (which will have positive logFC because we are analyzing *Adult vs P2*).
+
+However, in this case we are selecting genes upregulated in the KOs from Priego dataset. With this analysis we will understand what genes related to an mature phenotype in AMs are upregulated in the KOs, meaning that for this maturation-related genes, HIF aids in their upregulation (they do NOT contribute to the immature phenotype).
+
+```{r maturation-genes-up-ko}
+# Filter genotypes by p.value and LogFC
+AMs_list_Venn <- map(AMs_list, \(genotype) {
+  filter(genotype, adj.P.Val < 0.05 & logFC > 0) |> 
+    dplyr::select(SYMBOL) |> 
+    pull()
+})
+
+# Filter Manfred dataset by p.value and LogFC
+adultvsP2 |> filter(adj.P.Val < 0.05 & logFC > 0) |> 
+  dplyr::select(SYMBOL) |> 
+  pull() -> AdultVsP2Venn
+
+# Create a new list with all the genotypes we want to compare
+AMs_list_Venn_matureUp <- AMs_list_Venn
+AMs_list_Venn_matureUp[["AdultVsP2"]] <- AdultVsP2Venn
+
+# Venn altogether
+ggvenn(AMs_list_Venn_matureUp, 
+       fill_color =  c("#96b67c","#e3b963", "#bd626b", "#C9A0DC"),
+       set_name_size = 5, 
+       text_size = 3, 
+       fill_alpha = 0.8) + 
+  ggtitle("DEG in Adult vs P2 against all genotypes")
+
+# Lists for Venn separate
+VHL_Manf_venn <- list(VHL = AMs_list_Venn[["VHL"]], 
+                      AdultVsP2 = AdultVsP2Venn)
+
+DKO1_Manf_venn <- list(DKO1 = AMs_list_Venn[["DKO1"]], 
+                      AdultVsP2 = AdultVsP2Venn)
+
+DKO2_Manf_venn <- list(DKO2 = AMs_list_Venn[["DKO2"]], 
+                      AdultVsP2 = AdultVsP2Venn)
+
+# Venn diagrams
+ggvenn(VHL_Manf_venn, 
+       fill_color =  c("#96b67c", "#C9A0DC"),
+       set_name_size = 5, 
+       text_size = 3, 
+       fill_alpha = 0.8)
+
+ggvenn(DKO1_Manf_venn, 
+       fill_color =  c("#e3b963", "#C9A0DC"),
+       set_name_size = 5, 
+       text_size = 3, 
+       fill_alpha = 0.8)
+
+ggvenn(DKO2_Manf_venn, 
+       fill_color =  c("#bd626b", "#C9A0DC"),
+       set_name_size = 5, 
+       text_size = 3, 
+       fill_alpha = 0.8)
+```
+
+# Over representation analysis (ORA)
+
+## Load Kegg database
+
+```{r}
+## Create Kegg list (from Diego's new code)
+
+# We need a list, where each element is another list (with the name of each pathway), that contains character vectors with all the genes in each pathway
+
+tab <- getGeneKEGGLinks(species="mmu")
+tab$Symbol <- mapIds(
+  org.Mm.eg.db, tab$GeneID,
+  column="SYMBOL", keytype="ENTREZID"
+) 
+namesPathways <- getKEGGPathwayNames(species="mmu")
+rownames(namesPathways) <- namesPathways$PathwayID
+listKegg <- split(tab, f = tab$PathwayID)
+names(listKegg) <- namesPathways[gsub(pattern = "path:", 
+                                      replacement = "", 
+                                      x = names(listKegg)), "Description"] %>% 
+  gsub(pattern = " - Mus musculus (house mouse)", 
+       replacement = "", 
+       x = ., 
+       fixed = T)
+
+listKegg <- lapply(listKegg, function(x) x[["Symbol"]])
+```
+
+The function `enricher()` expects a data.frame with two columns:
+
+TERM GENE
+
+Therefore, we need to flatten the list into long format. Let's go!
+
+```{r}
+# Tidyverse way
+# enframe() converts lists into tibbles, assigning the name and values inside the list to new columns
+# unnest() expands a list inside a column
+listKegg |> enframe(name = "term", 
+                    value = "gene") |> unnest(cols = "gene") |>
+  filter(!is.na(gene) # Drop NAs
+              ) -> term2gene
+```
+
+## Prepare input
+
+We need the list of genes from each genotype that coincide with the DEGs from *Adult vs P2.* We can extract this information using the function `intersect()` (from base R).
+
+```{r}
+
+
+# Using intersect() to extract the overlapping genes of each dataset with adultvsP2
+# We will apply map() as well, since we have 3 datasets
+
+# IMMATURE (UP)
+#AMs_list_Venn_immature contains the DEG genes for each genotype and the AdultVP2 genes, which we extract. The same applies to the rest of comparisons.
+adultVsP2_immatureORA <- AMs_list_Venn_immature[["AdultVsP2"]]
+AMs_list_Venn_immatureORA <- AMs_list_Venn_immature[1:3]
+
+intersectsImmature <- map(AMs_list_Venn_immatureORA, \(genotypes) {
+  intersect(genotypes, adultVsP2_immatureORA)
+})
+
+# IMMATURE DOWN
+adultVsP2_immatureDownORA <- AMs_list_Venn_immatureDown[["AdultVsP2"]]
+AMs_list_Venn_immatureDownORA <- AMs_list_Venn_immatureDown[1:3]
+
+intersectsImmatureDown <- map(AMs_list_Venn_immatureDownORA, \(genotypes) {
+  intersect(genotypes, adultVsP2_immatureDownORA)
+})
+
+# MATURE (DOWN)
+adultVsP2_matureORA <- AMs_list_Venn_mature[["AdultVsP2"]]
+AMs_list_Venn_matureORA <- AMs_list_Venn_mature[1:3]
+
+intersectsMature <- map(AMs_list_Venn_matureORA, \(genotypes) {
+  intersect(genotypes, adultVsP2_matureORA)
+})
+
+
+# MATURE UP
+adultVsP2_matureUpORA <- AMs_list_Venn_matureUp[["AdultVsP2"]]
+AMs_list_Venn_matureUpORA <- AMs_list_Venn_matureUp[1:3]
+
+intersectsMatureUp <- map(AMs_list_Venn_matureUpORA, \(genotypes) {
+  intersect(genotypes, adultVsP2_matureUpORA)
+})
+
+all_intersects <- list(
+ immature_related_genes_UP_in_KOs =  intersectsImmature, 
+ mature_related_genes_DOWN_in_KOs = intersectsMature, 
+ immature_related_genes_DOWN_in_KOs = intersectsImmatureDown,
+ mature_related_genes_UP_in_KOs = intersectsMatureUp
+)
+```
+
+## Prepare the universe
+
+We need to prepare the "universe", which is the total list of genes from which your selection comes, the "background" genes. In this case, we will assume that are the universe is the genes common for both comparisons.
+
+```{r}
+universeGenes <- intersect(tableTotal[["SYMBOL"]], adultvsP2[["SYMBOL"]])
+```
+
+## Perform ORA
+
+This is done with the clusterProfiler library, using `enricher` .
+
+### Immature genes (upregulated in P2)
+
+#### Immature-related genes that go up in the VHL KOs
+
+```{r}
+resultORAimmature <- map(
+  intersectsImmature, 
+  \(genotypes) {
+  clusterProfiler::enricher(
+    gene = genotypes, 
+    universe = universeGenes, 
+    pvalueCutoff = 0.05, 
+    qvalueCutoff = 0.1,
+    TERM2GENE = term2gene
+  )
+})
+```
+
+#### Immature-related genes that go [down]{.underline} in the VHL KOs
+
+```{r}
+resultORAimmatureDown <- map(
+  intersectsImmatureDown, 
+  \(genotypes) {
+  clusterProfiler::enricher(
+    gene = genotypes, 
+    universe = universeGenes, 
+    pvalueCutoff = 0.05, 
+    qvalueCutoff = 0.1,
+    TERM2GENE = term2gene
+  )
+})
+```
+
+### Mature genes (Upregulated in adult)
+
+#### Mature-related genes that go down in the VHL KOs
+
+```{r}
+resultORAmature <- map(
+  intersectsMature, 
+  \(genotypes) {
+  clusterProfiler::enricher(
+    gene = genotypes, 
+    universe = universeGenes, 
+    pvalueCutoff = 0.05, 
+    qvalueCutoff = 0.1,
+    TERM2GENE = term2gene
+  )
+})
+```
+
+#### Mature-related genes that go up in the VHL KOs
+
+```{r}
+resultORAmatureUp <- map(
+  intersectsMatureUp, 
+  \(genotypes) {
+  clusterProfiler::enricher(
+    gene = genotypes, 
+    universe = universeGenes, 
+    pvalueCutoff = 0.05, 
+    qvalueCutoff = 0.1,
+    TERM2GENE = term2gene
+  )
+})
+```
+
+Put all of them in a list
+
+```{r}
+resultsORA <- list(
+ immature_related_genes_UP_in_KOs =  resultORAimmature, 
+ mature_related_genes_DOWN_in_KOs = resultORAmature, 
+ immature_related_genes_DOWN_in_KOs = resultORAimmatureDown,
+ mature_related_genes_UP_in_KOs = resultORAmatureUp
+)
+```
+
+## Plot
+
+```{r bar-plots}
+imap(resultsORA, \(x, ORAnames) {
+imap(x, \(ORAS, genotypename) {
+  barplot(
+    ORAS, 
+    showCategory = 20, 
+    font.size = 8
+  ) + 
+    labs(title = ORAnames, 
+         subtitle = genotypename)
+})
+})
+```
+
+```{r sample-dotplot}
+map(resultORAimmature, \(ORAS) {
+  dotplot(
+    ORAS, 
+    showCategory = 5, 
+    title = "Enriched Pathways", 
+    font.size = 8
+  )
+})
+```
+
+```{r dotplots-altogether}
+imap(all_intersects, \(intersect, name) {
+  result <- compareCluster(
+    geneClusters = intersect, 
+    fun = "enricher", 
+    qvalueCutoff = 0.1, 
+    pvalueCutoff = 0.05,
+    TERM2GENE = term2gene, 
+    universe = universeGenes)
+  
+  dotplot(result) + 
+     labs(title = name)
+})
+```
+
+# References

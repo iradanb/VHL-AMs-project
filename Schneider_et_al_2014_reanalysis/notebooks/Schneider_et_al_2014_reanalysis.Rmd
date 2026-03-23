@@ -1,0 +1,476 @@
+---
+title: "Schneider et al 2014 reanalysis"
+author: "Irene Adán-Barrientos"
+date: "2025-12-27"
+output: 
+  html_document: 
+    toc: TRUE #Table of contents
+    toc_float: TRUE #Floating instead of at the beginniing
+    number_sections: TRUE
+    theme: readable 
+    collapse: FALSE
+bibliography: references.bib
+link-citations: TRUE
+editor_options: 
+  chunk_output_type: inline
+---
+
+```{=html}
+<style>
+
+body {
+text-align: justify;
+  
+}
+
+a {
+  color: #F96648;  /* Colour of the links!*/
+}
+
+a:hover {
+  color: #3F9AAE;  /* Color when going over it! */
+}
+
+/* Heading 1 color */
+h1 {
+  color: #3F9AAE; 
+}
+
+h2 {
+  color: #F96E5B;
+}
+
+</style>
+```
+
+# Introduction
+
+We want to analyze a public microarray from [@schneider2014]. I downloaded the public data from [@gse60249], and then kept only the WT samples, as we are not interested in the KO. We have macrophage transcripts from P2 (day 2 after birth), P11 (day 11 after birth) and adult. We want to change what are the differentially expressed genes (DEGs) between adult vs P2 (early+late changes) and P11 vs P2 (early changes) especially, and also adult vs P11. With this list of genes, we will study the maturation signature in the VHL, VHL-HIF1, VHL-HIF2 and VHL-HIF1-HIF2 KO macrophages.
+
+# Setup
+
+## Libraries
+
+```{r setup, message=FALSE}
+# Libraries that we will use
+## Directories
+library(here)
+
+## Microarray libraries
+library(affy) # Handles Affymetrix (.cel) data (opening, normalization, quality control)
+library(oligo) # Handles newer Affymetrix data and other platforms, it is more modern version of "affy" basically
+
+## Statistics
+library(limma) # Statistical analysis of DE gene. expression (specific for microarray), linear models, multiple testing, but works with any normalized data
+library(statmod) # Complemento a limma, con más análisis para hacer
+
+## Quality control
+library(arrayQualityMetrics)
+
+## genes
+library(biomaRt)
+library(org.Mm.eg.db) # KEGG database
+library(GO.db) # GO database
+## Annotation
+library(mogene11sttranscriptcluster.db) # To anotate mouse genomes, from Affymetrix. There are others such as mouse4302.db.
+library(AnnotationDbi) # To map the probesets
+
+## fgsea
+library(fgsea)
+
+## tidyverse
+library(tidyverse)
+
+## seed
+set.seed(0)
+
+#Paths
+path_figures <- here("figureOutput")
+path_raw <- here("raw")
+path_metadata <- here("metadata")
+path_quality <- here("qualityMetricsRaw")
+path_quality_normalized <- here("qualityMeticsNormalized")
+path_output <- here("output")
+
+# Rmarkdown settings
+knitr::opts_chunk$set(
+  echo = TRUE, 
+  fig.align = "center",
+  fig.pos = "H", 
+  fig.path = here("figureOutput", "plot-"), 
+  message = FALSE, 
+  warning = FALSE, 
+  
+  dev = c("png", "pdf"), # Creates both PNG and PDF output
+  dpi = 600,  # Resolution of PNG
+  fig.width = 7,
+  fig.heigth = 5)
+## global options
+options(encoding = "UTF-8") 
+```
+
+# Load data
+
+We will load the CEL files into a single object. 
+
+```{r load-data}
+# List cell files with directories
+where_celFiles <- list.celfiles(path_raw, full.names = TRUE)
+# Read the cel files, which will save them into one object
+raw_data <- read.celfiles(where_celFiles)
+# You can manually visualize some of the results of the microarray (the intensities), this is a generic function
+image(raw_data[,1]) #only the first sample
+```
+
+## Navigating metadata and adding new metadata
+
+We want to check what is the metadata in this experiment. For that, we access the phenoData slot:
+
+```{r navigate-metadata}
+# We store it in an object to be able to add more thingies
+# We use rownames_to_column from tibble library to assign a sampleID column that will be usefull later for merging with the new metadata
+metadata <- pData(raw_data) %>% rownames_to_column("SampleID")
+metadata
+```
+
+As you can see, we do not have a lot of interesting information, so we will add info of the different experimental groups from a `metadata.tsv` file
+
+```{r new-metadata}
+metadata_add <- read.csv2(file.path(path_metadata, "metadata.csv"))
+
+metadata_add
+```
+
+We must join the two metadata so that we do not lose any info.
+
+```{r combine-metadata}
+metadata
+metadata_add
+metadata_new <- left_join(metadata, metadata_add) %>% 
+  column_to_rownames("SampleID") 
+metadata_new
+# Now we transform the levels to factors, so they are ordered by increasing age. This will be useful later when we do comparisons with limma, they need to be ordered! We have to reassign the column in this way for it to be saved.
+metadata_new$Age <- factor(metadata_new$Age, levels = c("P2", "P11", "adult"))
+str(metadata_new)
+```
+
+Now let's add it:
+
+```{r add new-metadata}
+pData(raw_data) <- metadata_new
+pData(raw_data)
+```
+
+Éxito!! 😃
+
+# Quality control
+
+Let's check the quality of the samples! For that, we use a package from Bioconductor called `arrayQualityMetrics` . This will create a quality assessment in the path_quality folder.
+
+```{r a-lot-of-quality-control, eval=FALSE}
+arrayQualityMetrics(raw_data, path_quality, force = TRUE) # Forzamos para que sobreescriba si hay algo ya!
+```
+
+We can also plot the histograms of the intensities and other things with the `oligo` package. The affy doesn't work because this probeset is apparently newer (according to Claude).
+
+```{r oligo-quality-control, fig.height=7, fig.width=8}
+oligo::hist(raw_data, target = "core") #Shows only well annotated high confidence transcripts (alternative: which="full", (all) or "bg" (background))
+par(mar = c(15, 2, 2, 2)) #Increase margins so names fit!! 1.Abajo, 2. Izq, 3. Arriba, 4. dcha
+oligo::boxplot(raw_data, 
+               target = "core", 
+               names = sampleNames(raw_data), # Nombres
+               las = 2, # Leyenda en vertical
+               )
+```
+
+# Normalization
+
+```{r normalization-with-rma, fig.height=8, fig.width=7}
+#Here we are using a command that normalizes the expression values, but we want to go further, we want to normalize and then combine the different probes for the same gene to get an average, so we are using another one
+
+#norm_data <- oligo::normalize(raw_data, method='quantile',which='pm')
+
+# This is the one we like more, it is the most popular, and does 3 things:
+# 1. Removes background noise
+# 2. Normalizes by quantiles
+# 3. Sumarization: combines probe values of the same gene, into probesets. I think they are different probes for each gene, but normally only one probeset per gene I think.
+
+norm_data <- oligo::rma(raw_data, target = "core")
+
+oligo::hist(norm_data, target = "core") #Shows only well annotated high confidence transcripts (alternative: which="full", (all) or "bg" (background))
+par(mar = c(15, 2, 2, 2)) #Increase margins so names fit!! 1.Abajo, 2. Izq, 3. Arriba, 4. dcha
+oligo::boxplot(norm_data, 
+               target = "core", 
+               names = sampleNames(raw_data), # Nombres
+               las = 2, # Leyenda en vertical
+               )
+```
+
+## More quality control after normalization
+
+```{r quality-control-normalized, eval=FALSE}
+
+arrayQualityMetrics(raw_data, path_quality_normalized, force = TRUE) # Forzamos para que sobreescriba si hay algo ya!
+```
+
+## Filtering out control probesets that are not annotated
+
+I did this step because there were a lot of NAs at the DAG genes (for example in adult vs P2 there were aprox 33% NA genes).
+
+```{r filter-out-non-annotated-probes}
+
+# Create dictionary (this is explained further below after limma analysis)
+
+expr <- exprs(norm_data) #Expression data
+str(expr)
+probes_cluster <- row.names(expr) #Probe names
+
+# Dictionary for Gene names (SYMBOL). Also useful at the end.
+gene_symbols <- mapIds(mogene11sttranscriptcluster.db, 
+                       keys = probes_cluster, 
+                       column = "SYMBOL", 
+                       keytype = "PROBEID", #El input que das
+                       multiVals = "first"
+                       )
+# Dictionary for ENTREZID. Useful only later.
+gene_ENTREZID <- mapIds(mogene11sttranscriptcluster.db, 
+                       keys = probes_cluster, 
+                       column = "ENTREZID", 
+                       keytype = "PROBEID", #El input que das
+                       multiVals = "first"
+                       )
+
+# We will keep only the probes that match gene symbols.
+notNA <- !is.na(gene_symbols) # Returns a logical vector telling which ones are not NA
+
+filtered_data <- norm_data[notNA, ] # Subsetting only the ones that are not NA
+```
+
+# Statistical analysis with limma
+
+## Let's get into it!
+
+I followed the instructions on limma's manual for most of the procedure: [@smyth2002]. Very useful!
+
+### Create linear model
+
+First we must design a model matrix that encodes the experimental design.
+
+```{r experimental-design-matrix}
+# We store the experimental design, which we create using model matrix. ~ is used to indicate that we are going to introduce a regression curve, creo. We set the intercept to 0 (no queremos un intercept, solo un factor que multiplique a cada condición), y luego indicamos cómo queremos que nos agrupe los datos, por la columna de Age.
+
+exp_design <- model.matrix(~0+filtered_data[["Age"]])
+exp_design
+
+# Renombramos las columnas para que sea más visual.
+colnames(exp_design) <- c("P2", "P11", "adult")
+exp_design
+```
+
+### Fit the samples to the linear model
+
+```{r fit-linear-model-and-eBayes-venn}
+# Fitting the data to the linear model according to the design.
+fit_data <- lmFit(filtered_data, exp_design) 
+# Make a contrast matrixt to tell limma what to we want to compare
+contrast_matrix <- makeContrasts(P11-P2, adult-P11, adult-P2, 
+                                 levels = exp_design)
+contrast_matrix
+# Hacer contraste de hipótesis
+fit_data2 <- contrasts.fit(fit_data, contrast_matrix)
+# Make it more robust to outliers with empirical Bayes
+fit_data_eBayes <- eBayes(fit_data2)
+# Not sure what this does
+results <- decideTests(fit_data_eBayes)
+
+# Save DEG genes from different comparisons into a dataframe
+P11vsP2_genes <- topTable(fit_data_eBayes, 
+                       coef = "P11 - P2", 
+                       adjust.method = "BH", 
+                       number = Inf, 
+                       p.value = 1, 
+                       sort.by = "logFC")
+adultvsP2_genes <- topTable(fit_data_eBayes, 
+                       coef = "adult - P2", 
+                       adjust.method = "BH", 
+                       number = Inf, 
+                       p.value = 1, 
+                       sort.by = "logFC")
+adultvsP11_genes <- topTable(fit_data_eBayes, 
+                       coef = "adult - P11", 
+                       adjust.method = "BH", 
+                       number = Inf, 
+                       p.value = 1, 
+                       sort.by = "logFC")
+
+for (comparison in c("adult - P11", "adult - P11", "P11 - P2")) {
+              topTable(fit_data_eBayes, 
+                       coef = comparison, 
+                       adjust.method = "BH", 
+                       p.value = 1)  %>% print() #Si usas un for loop no se imprimen las cosas automáticamente!!!!
+}
+
+vennDiagram(results)
+```
+
+# Map probe IDs
+
+```{r Map-probe-IDs-keys}
+# Let's find out what kind of annotation we have to use:
+raw_data@annotation
+# To check what keytypes a db admits:
+keytypes(mogene11sttranscriptcluster.db)
+# To see columns
+columns(mogene11sttranscriptcluster.db)
+# To check what a certain column looks like inside a dabatase, use this:
+keys(mogene11sttranscriptcluster.db, keytype = "PROBEID") %>% head()
+
+
+# Extract expression values of each probeset for each sample, and find the identifiers (row names)
+expr <- exprs(norm_data) #Expression data
+str(expr)
+probes_cluster <- row.names(expr) #Probe names
+
+```
+
+Let's now "translate" our results, by adding gene SYMBOLS and ENTREZID:
+
+```{r Map-probe-IDs}
+# For this we are using the dicitonaries we created when filtering probes (after normalization.)
+
+# P11 vs P2
+P11vsP2_genes$SYMBOL <- gene_symbols[rownames(P11vsP2_genes)]
+P11vsP2_genes$ENTREZID <- gene_ENTREZID[rownames(P11vsP2_genes)]
+head(P11vsP2_genes)
+
+# adult vs P2
+adultvsP2_genes$SYMBOL <- gene_symbols[rownames(adultvsP2_genes)]
+adultvsP2_genes$ENTREZID <- gene_ENTREZID[rownames(adultvsP2_genes)]
+head(adultvsP2_genes)
+
+# adult vs P11
+adultvsP11_genes$SYMBOL <- gene_symbols[rownames(adultvsP11_genes)]
+adultvsP11_genes$ENTREZID <- gene_ENTREZID[rownames(adultvsP11_genes)]
+head(adultvsP11_genes)
+```
+
+## Save results
+
+```{r}
+
+# Create a list with all comparisons
+Manfred_list <- list(
+  "adultvsP2" = adultvsP2_genes, 
+  "P11vsP2" = P11vsP2_genes, 
+  "adultvsP11" = adultvsP11_genes
+)
+
+imap(Manfred_list, (\(comparisons, name) {
+  write.table(comparisons, 
+              file = here("output", paste0("all_genes_", name, ".txt")), 
+              quote = FALSE,
+              sep = "\t")
+  return(paste(name, "hecho"))
+}))
+```
+
+# GSEA
+
+## Rank genes
+
+```{r}
+
+# Do the ranks for the 3 comparisons at the same time like a pro
+ranks_list <- lapply(Manfred_list, function(df) {
+  ranks <- df$logFC
+  names(ranks) <- df$SYMBOL
+  ranks <- sort(ranks, decreasing = TRUE)
+  return(ranks)
+})
+```
+
+## Load KEGG database
+
+```{r}
+## Create Kegg list (from Diego's new code)
+tab <- getGeneKEGGLinks(species="mmu")
+tab$Symbol <- mapIds(
+  org.Mm.eg.db, tab$GeneID,
+  column="SYMBOL", keytype="ENTREZID"
+) 
+namesPathways <- getKEGGPathwayNames(species="mmu")
+rownames(namesPathways) <- namesPathways$PathwayID
+listKegg <- split(tab, f = tab$PathwayID)
+names(listKegg) <- namesPathways[gsub(pattern = "path:", 
+                                      replacement = "", 
+                                      x = names(listKegg)), "Description"] %>% 
+  gsub(pattern = " - Mus musculus (house mouse)", 
+       replacement = "", 
+       x = ., 
+       fixed = T)
+
+listKegg <- lapply(listKegg, function(x) x[["Symbol"]])
+```
+
+## Perform fgsea
+
+```{r}
+# Do FGSEA KEGG for the 3 comparisons
+
+## There are duplicates, fgsea cannot handle this (ASK DIEGO)
+dup_names <- map(ranks_list, \(ranks)
+  names(ranks)[duplicated(names(ranks))])
+
+# Remove duplicates
+ranksNotDupl <- map(ranks_list, \(ranks)
+                    ranks[!duplicated(names(ranks))]
+                    )
+
+# Perform fgsea
+fgseaResultsManfred <- lapply(ranksNotDupl, function(ranks) {
+  fgsea(listKegg, 
+        ranks, 
+        minSize = 15, 
+        maxSize = 500)
+})
+```
+
+## Plot significant pathways
+
+```{r GSEA Manfred, fig.height=12, fig.width=8}
+# Helper function to find significant pathways
+find_fgsea <- function(fgsea_result, 
+                       p.adj = 0.05) {
+  fgsea_result[order(fgsea_result$NES), ] |> 
+    filter(padj < p.adj) |> 
+    select(pathway) |> 
+    pull() -> result
+  return(result)
+}
+
+# Plots
+map2(ranksNotDupl, fgseaResultsManfred, \(ranks, fgsea) {
+  myplot <- plotGseaTable(pathways = listKegg[find_fgsea(fgsea)], 
+                stats = ranks, 
+                fgseaRes = fgsea, 
+                gseaParam = 0.5)
+  return(myplot)
+})
+```
+
+## Save results
+
+```{r}
+imap(fgseaResultsManfred, (\(fgseaRes, name) {
+  write.table(fgseaRes[ ,1:7], 
+              file = here("output-fgsea-tables", paste0(name, ".txt")), 
+              quote = FALSE,
+              row.names = FALSE,
+              sep = "\t")
+  return(paste(name, "hecho"))
+}))
+
+
+```
+
+# References
